@@ -355,8 +355,47 @@ class Qwen4FixedChatTemplateTests(unittest.TestCase):
                         },
                     ],
                 )
-                # The first variant wins; the rest stays as literal content.
+                # </think> wins; the variant stays as literal content.
                 self.assertIn("<think>r</think>x" + variant + "y<|im_end|>", out)
+                # On its own the variant closes the block.
+                out = render(
+                    self.template,
+                    messages=[{"role": "assistant", "content": "<think>r" + variant + "y"}],
+                )
+                self.assertIn("<|im_start|>assistant\n<think>r</think>y<|im_end|>", out)
+
+    def test_rescue_thinking_open_tag(self):
+        out = render(
+            self.template,
+            messages=[{"role": "assistant", "content": "<thinking>plan</thinking>ans"}],
+        )
+        self.assertIn("<|im_start|>assistant\n<think>plan</think>ans<|im_end|>", out)
+
+    def test_rescue_when_reasoning_field_is_empty(self):
+        # Serializers keep null fields; that must not disable the rescue.
+        for key in ("reasoning_content", "reasoning"):
+            for value in (None, "", []):
+                for content, expected in (
+                    ("<think>plan</think>ans", "<think>plan</think>ans"),
+                    ("<think>plan", "<think>plan</think>"),
+                ):
+                    with self.subTest(key=key, value=value, content=content):
+                        out = render(
+                            self.template,
+                            messages=[{"role": "assistant", "content": content, key: value}],
+                        )
+                        self.assertIn("<|im_start|>assistant\n" + expected + "<|im_end|>", out)
+
+    def test_rescue_output_is_compact(self):
+        for content, expected in (
+            ("plan\n</think>\n\nans", "<think>plan</think>ans"),
+            ("<think>\nplan\n</think>\n\nans", "<think>plan</think>ans"),
+            ("<think>plan\n<tool_call>x", "<think>plan</think><tool_call>x"),
+            ("pre <think>plan", "<think>plan</think>pre"),
+        ):
+            with self.subTest(content=content):
+                out = render(self.template, messages=[{"role": "assistant", "content": content}])
+                self.assertIn("<|im_start|>assistant\n" + expected + "<|im_end|>", out)
 
     def test_rescue_unclosed_think(self):
         out = render(
@@ -384,20 +423,43 @@ class Qwen4FixedChatTemplateTests(unittest.TestCase):
         self.assertEqual(out.count("<tool_call>"), 1)
 
     def test_reasoning_key_is_authoritative(self):
-        # A present reasoning key suppresses rescue; content is cut at the
-        # first think-end variant, everything after it is kept.
-        out = render(
-            self.template,
-            messages=[
-                {
-                    "role": "assistant",
-                    "content": "c<think>rescued</think>tail",
-                    "reasoning_content": "real",
-                },
-            ],
-        )
-        self.assertIn("<think>real</think>tail<|im_end|>", out)
-        self.assertNotIn("rescued", out)
+        # Non-empty reasoning suppresses rescue; a duplicated think block at
+        # the head of the content is removed.
+        for content in ("<think>rescued</think>tail", "real</think>\n\ntail"):
+            with self.subTest(content=content):
+                out = render(
+                    self.template,
+                    messages=[
+                        {"role": "assistant", "content": content, "reasoning_content": "real"},
+                    ],
+                )
+                self.assertIn("<|im_start|>assistant\n<think>real</think>tail<|im_end|>", out)
+
+    def test_think_tags_in_prose_kept_with_reasoning(self):
+        for content in (
+            "Use `<think>` to open. More text",
+            "Intro. `</think>` closes. Tail",
+            "Wrap it in <think>...</think> tags",
+        ):
+            with self.subTest(content=content):
+                out = render(
+                    self.template,
+                    messages=[
+                        {"role": "assistant", "content": content, "reasoning_content": "r"},
+                    ],
+                )
+                self.assertIn("<think>r</think>" + content + "<|im_end|>", out)
+
+    def test_inline_tool_call_markup_cut_but_prose_kept(self):
+        inline = "<tool_call>\n<function=f>\n</function>\n</tool_call>"
+        for content, expected in (
+            ("The <tool_call> tag is x", "The <tool_call> tag is x"),
+            ("go " + inline, "go"),
+            ("The <tool_call> tag " + inline, "The <tool_call> tag"),
+        ):
+            with self.subTest(content=content):
+                out = render(self.template, messages=[assistant_tool_call("f", {}, content=content)])
+                self.assertIn("<think></think>" + expected + inline + "<|im_end|>", out)
 
     def test_reasoning_key_precedence(self):
         out = render(
@@ -767,6 +829,31 @@ class Qwen4FixedChatTemplateTests(unittest.TestCase):
         )
         self.assertIn("Picture 1: <|vision_start|>", out)
 
+    def test_add_vision_id_counts_tool_images(self):
+        out = render(
+            self.template,
+            messages=[
+                {"role": "user", "content": [{"type": "image"}]},
+                assistant_tool_call("f", {}, tool_call_id="c1"),
+                {"role": "tool", "tool_call_id": "c1", "content": [{"type": "image"}]},
+            ],
+            add_vision_id=True,
+        )
+        self.assertIn("<|im_start|>tool\nPicture 2: ", out)
+
+    def test_null_media_fields_ignored(self):
+        for part in (
+            {"type": "text", "text": "hello", "image_url": None},
+            {"text": "hello", "image": None},
+        ):
+            with self.subTest(part=part):
+                out = render(self.template, messages=[{"role": "user", "content": [part]}])
+                self.assertIn("<|im_start|>user\nhello<|im_end|>", out)
+
+    def test_untyped_media_parts_detected(self):
+        out = render(self.template, messages=[{"role": "user", "content": [{"image_url": {"url": "u"}}]}])
+        self.assertIn("<|image_pad|>", out)
+
     def test_mapping_content_tojson(self):
         out = render(self.template, messages=[{"role": "user", "content": {"k": "v"}}])
         self.assertIn('{"k": "v"}', out)
@@ -816,6 +903,22 @@ class Qwen4FixedChatTemplateTests(unittest.TestCase):
         # Only the last user turn is steered; earlier ones stay verbatim.
         self.assertIn("u1 <|think_low|>", out)
         self.assertNotIn("u2 <|think_off|>", out)
+
+    def test_effort_tokens_match_kwarg_ladder(self):
+        # Each token must resolve like the same-named reasoning_effort value.
+        for effort in ("off", "low", "medium", "high", "xhigh", "minimal", "max"):
+            line = render(
+                self.template,
+                messages=[{"role": "user", "content": "q"}],
+                reasoning_effort=effort,
+            ).split("<|im_end|>")[0]
+            for role in ("system", "user"):
+                with self.subTest(effort=effort, role=role):
+                    msgs = [{"role": role, "content": "x <|think_" + effort + "|>"}]
+                    if role == "system":
+                        msgs.append({"role": "user", "content": "q"})
+                    out = render(self.template, messages=msgs)
+                    self.assertEqual(out.split("<|im_end|>")[0], line)
 
     def test_user_off_wins_within_message(self):
         out = render(
@@ -905,7 +1008,8 @@ class Qwen4FixedChatTemplateTests(unittest.TestCase):
             messages=[
                 assistant_tool_call("f", {}, tool_call_id="c1"),
                 {"role": "tool", "tool_call_id": "c1", "content": "error: first fail"},
-                {"role": "tool", "tool_call_id": "c1", "content": "error: second fail"},
+                assistant_tool_call("f", {}, tool_call_id="c2"),
+                {"role": "tool", "tool_call_id": "c2", "content": "error: second fail"},
             ],
             add_generation_prompt=True,
         )
@@ -914,13 +1018,28 @@ class Qwen4FixedChatTemplateTests(unittest.TestCase):
         # Generation prompt closes the think block after repeated failures.
         self.assertTrue(out.endswith("<|im_start|>assistant\n<think></think>"))
 
+    def test_parallel_failures_count_as_one_round(self):
+        out = render(
+            self.template,
+            messages=[
+                assistant_tool_call("f", {}, tool_call_id="c1"),
+                {"role": "tool", "tool_call_id": "c1", "content": "error: a"},
+                {"role": "tool", "tool_call_id": "c1", "content": "error: b"},
+            ],
+            add_generation_prompt=True,
+        )
+        self.assertEqual(out.count(WARN_ONE), 2)
+        self.assertNotIn(WARN_MULTI, out)
+        self.assertTrue(out.endswith("<|im_start|>assistant\n<think>"))
+
     def test_user_turn_resets_failures(self):
         out = render(
             self.template,
             messages=[
                 assistant_tool_call("f", {}, tool_call_id="c1"),
                 {"role": "tool", "tool_call_id": "c1", "content": "error: first fail"},
-                {"role": "tool", "tool_call_id": "c1", "content": "error: second fail"},
+                assistant_tool_call("f", {}, tool_call_id="c2"),
+                {"role": "tool", "tool_call_id": "c2", "content": "error: second fail"},
                 {"role": "user", "content": "again"},
             ],
             add_generation_prompt=True,

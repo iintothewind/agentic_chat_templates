@@ -69,9 +69,20 @@ My Models → model settings → Prompt Template → paste the `.jinja` path.
 --tool-call-parser qwen3_coder --reasoning-parser qwen3
 
 # Qwen4
+--tokenizer-mode hf \
+--tokenizer /path/to/Qwen4-35B-A3B/tokenizer-compat \
 --chat-template /path/to/qwen4_fixed_template.jinja \
 --tool-call-parser qwen4 --reasoning-parser qwen4
 ```
+
+For Qwen4, vLLM selects its native chat encoder by default, and that encoder
+rejects any Jinja template (`Qwen4 native chat encoding does not accept a
+Jinja chat template`). The two tokenizer flags switch to the Hugging Face
+renderer and to the conventional tokenizer that ships in the checkpoint's
+`tokenizer-compat/` directory (point the flag at a local download). They are
+derived from the vLLM source and the model's tokenizer notes and have not been
+tested against a running server. Trade-off: the native encoder never turns
+message text into control tokens, a rendered Jinja string can.
 
 ### Prompt-level thinking control
 
@@ -126,7 +137,9 @@ conflict raise — an explicit effort wins otherwise).
 Prompt-level tokens work the same as 3.8 (`<|think_off|>`,
 `<|think_on|>`, `<|think_low|>`, `<|think_medium|>`, `<|think_xhigh|>`,
 plus `<|think_minimal|>`, `<|think_high|>`, `<|think_max|>`), steered by
-the first system/developer message or the last user turn.
+the first system/developer message or the last user turn. Each token
+resolves like the same-named kwarg value, so `<|think_high|>` means
+`high` here, not `xhigh` as in 3.8.
 
 ### Fixed behaviour
 

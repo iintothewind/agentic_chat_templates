@@ -76,16 +76,19 @@ def _env():
 
 
 def _official_template():
-    """Fetch (and cache) the official template; None when unavailable."""
+    """Fetch (and cache) the official template; None when unavailable.
+
+    Only a failed download returns None. A template that no longer
+    compiles must fail the tests instead of silently skipping them.
+    """
     CACHE.mkdir(exist_ok=True)
     path = CACHE / "qwen4-35b-a3b.jinja"
     try:
         if not path.exists():
             path.write_bytes(urllib.request.urlopen(OFFICIAL_URL, timeout=30).read())
-        source = GEN_TAG.sub("", path.read_text(encoding="utf-8"))
-        return _env().from_string(source)
-    except Exception:
+    except OSError:
         return None
+    return _env().from_string(GEN_TAG.sub("", path.read_text(encoding="utf-8")))
 
 
 def _frag(template, args, **kw):
@@ -220,7 +223,7 @@ FULL_CASES = [
     ("effort_off", [{"role": "user", "content": "q"}], {"reasoning_effort": "off", "add_generation_prompt": True}),
     ("effort_low", [{"role": "user", "content": "q"}], {"reasoning_effort": "low"}),
     ("effort_xhigh", [{"role": "user", "content": "q"}], {"reasoning_effort": "xhigh"}),
-    ("no_tools_no_system", [{"role": "user", "content": "q"}], {"add_generation_prompt": True}),
+    ("user_only", [{"role": "user", "content": "q"}], {"add_generation_prompt": True}),
     (
         "developer_and_system_mid",
         [
@@ -241,6 +244,28 @@ FULL_CASES = [
                     {"type": "image_url", "image_url": {"url": "u"}},
                     {"type": "video", "video": "v"},
                 ],
+            },
+        ],
+        {},
+    ),
+    (
+        "text_part_with_null_media_fields",
+        [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": "hello", "image_url": None, "video": None}],
+            },
+        ],
+        {},
+    ),
+    (
+        "tool_call_tag_in_prose",
+        [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "content": "The <tool_call> tag is special",
+                "tool_calls": [{"id": "c1", "type": "function", "function": {"name": "f", "arguments": {}}}],
             },
         ],
         {},
@@ -318,13 +343,13 @@ class OfficialQwen4ComparisonTests(unittest.TestCase):
         if self.official is None:
             self.skipTest("official Qwen4 template unavailable")
         for name, msgs, kw in FULL_CASES:
-            with self.subTest(case=name):
-                merged = dict(PARITY_KW)
-                merged.update(kw)
-                self.assertEqual(
-                    self.fork.render(messages=msgs, tools=[TOOL], **merged),
-                    self.official.render(messages=msgs, tools=[TOOL], **merged),
-                )
+            for tools in (None, [TOOL]):
+                with self.subTest(case=name, tools=bool(tools)):
+                    merged = {**PARITY_KW, **kw, "tools": tools}
+                    self.assertEqual(
+                        self.fork.render(messages=msgs, **merged),
+                        self.official.render(messages=msgs, **merged),
+                    )
 
 
 if __name__ == "__main__":

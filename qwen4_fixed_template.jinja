@@ -51,7 +51,8 @@
    - Robust <think> variant handling and unclosed-think rescue; rescued
      reasoning also has control tokens stripped.
    - Tool error detection with guidance injected into the tool turn, plus a
-     consecutive-failure guard at the generation prompt. Detection is
+     consecutive-failure guard at the generation prompt (counted per
+     assistant round; parallel failures count once). Detection is
      anchored to the head of the payload so log prose and source snippets do
      not trigger false warnings. Official has no such warnings; disable with
      inject_tool_error_warnings=false.
@@ -77,8 +78,9 @@
      harness bug).
    - verbose_tool_instructions=false + inject_tool_error_warnings=false +
      official kwarg values render byte-identical to the official template
-     for every input the official accepts (dict tool arguments, no think
-     tags inside assistant content/reasoning, no steering tokens).
+     for every non-empty conversation the official accepts (dict tool
+     arguments, no think tags or inline <tool_call> markup inside assistant
+     content, no steering tokens, no media in system turns).
 
    Kwarg Surface
    -------------
@@ -95,11 +97,35 @@
         {{- content }}
     {%- elif content is iterable and content is not mapping %}
         {%- for item in content %}
+            {#- An explicit known type wins, like official; keys are only
+                sniffed for untyped or unknown parts, ignoring null fields
+                (serializers emit e.g. "image_url": null on text parts). -#}
+            {%- set part_kind = '' %}
+            {%- if item is mapping %}
+                {%- set part_type = item.get('type') %}
+                {%- if part_type == 'text' %}
+                    {%- set part_kind = 'text' %}
+                {%- elif part_type in ('image', 'image_url') %}
+                    {%- set part_kind = 'image' %}
+                {%- elif part_type in ('video', 'video_url') %}
+                    {%- set part_kind = 'video' %}
+                {%- elif part_type in ('audio', 'audio_url') %}
+                    {%- set part_kind = 'audio' %}
+                {%- elif item.get('image') is not none or item.get('image_url') is not none %}
+                    {%- set part_kind = 'image' %}
+                {%- elif item.get('video') is not none or item.get('video_url') is not none %}
+                    {%- set part_kind = 'video' %}
+                {%- elif item.get('audio') is not none or item.get('audio_url') is not none %}
+                    {%- set part_kind = 'audio' %}
+                {%- elif 'text' in item %}
+                    {%- set part_kind = 'text' %}
+                {%- endif %}
+            {%- endif %}
             {%- if item is string %}
                 {{- item }}
             {%- elif item is not mapping %}
                 {{- item | string }}
-            {%- elif item.type == 'image' or item.type == 'image_url' or 'image' in item or 'image_url' in item %}
+            {%- elif part_kind == 'image' %}
                 {%- if is_system_content %}
                     {{- raise_exception('System message cannot contain images.') }}
                 {%- endif %}
@@ -110,7 +136,7 @@
                     {{- 'Picture ' ~ image_count.value ~ ': ' }}
                 {%- endif %}
                 {{- '<|vision_start|><|image_pad|><|vision_end|>' }}
-            {%- elif item.type == 'video' or item.type == 'video_url' or 'video' in item or 'video_url' in item %}
+            {%- elif part_kind == 'video' %}
                 {%- if is_system_content %}
                     {{- raise_exception('System message cannot contain videos.') }}
                 {%- endif %}
@@ -121,9 +147,9 @@
                     {{- 'Video ' ~ video_count.value ~ ': ' }}
                 {%- endif %}
                 {{- '<|vision_start|><|video_pad|><|vision_end|>' }}
-            {%- elif item.type == 'audio' or item.type == 'audio_url' or 'audio' in item or 'audio_url' in item %}
+            {%- elif part_kind == 'audio' %}
                 {{- '<|audio_start|><|audio_pad|><|audio_end|>' }}
-            {%- elif item.type == 'text' or 'text' in item %}
+            {%- elif part_kind == 'text' %}
                 {{- item.text | default('', true) }}
             {%- else %}
                 {{- raise_exception('Unexpected content part type ' ~ item.get('type') ~ '. Supported types are text, image, image_url, video, video_url, audio and audio_url.') }}
@@ -591,11 +617,11 @@
             {%- set ns_inject.sys_tokens = true %}
             {%- set ns_inject.effort = 'low' %}
         {%- endif %}
-        {%- if '<|think_medium|>' in scan %}
+        {%- if '<|think_medium|>' in scan or '<|think_high|>' in scan %}
             {%- set ns_inject.sys_tokens = true %}
             {%- set ns_inject.effort = 'high' %}
         {%- endif %}
-        {%- if '<|think_xhigh|>' in scan or '<|think_high|>' in scan or '<|think_max|>' in scan %}
+        {%- if '<|think_xhigh|>' in scan or '<|think_max|>' in scan %}
             {%- set ns_inject.sys_tokens = true %}
             {%- set ns_inject.effort = 'xhigh' %}
         {%- endif %}
@@ -607,13 +633,13 @@
         {%- elif '<|think_on|>' in scan %}
             {%- set ns_inject.user_tokens = true %}
             {%- set ns_inject.effort = ns_kw.effort if ns_kw.effort is not none else 'high' %}
-        {%- elif '<|think_xhigh|>' in scan or '<|think_high|>' in scan or '<|think_max|>' in scan %}
+        {%- elif '<|think_xhigh|>' in scan or '<|think_max|>' in scan %}
             {%- set ns_inject.user_tokens = true %}
             {%- set ns_inject.effort = 'xhigh' %}
         {%- elif '<|think_low|>' in scan or '<|think_minimal|>' in scan %}
             {%- set ns_inject.user_tokens = true %}
             {%- set ns_inject.effort = 'low' %}
-        {%- elif '<|think_medium|>' in scan %}
+        {%- elif '<|think_medium|>' in scan or '<|think_high|>' in scan %}
             {%- set ns_inject.user_tokens = true %}
             {%- set ns_inject.effort = 'high' %}
         {%- endif %}
@@ -657,7 +683,7 @@ Reminder:
     {%- endif %}
 {%- endif %}
 {{- '<|im_end|>\n' }}
-{%- set ns_loop = namespace(seen_sys=false, last_tool_failed=false, consecutive_failures=0) %}
+{%- set ns_loop = namespace(seen_sys=false, last_tool_failed=false, consecutive_failures=0, round_failed=false) %}
 {%- for message in messages %}
     {%- set role = 'system' if message.get('role') == 'developer' else message.get('role') %}
     {%- if role == 'system' or role == 'user' %}
@@ -677,28 +703,26 @@ Reminder:
         {%- if role == 'user' %}
             {%- set ns_loop.last_tool_failed = false %}
             {%- set ns_loop.consecutive_failures = 0 %}
+            {%- set ns_loop.round_failed = false %}
         {%- endif %}
     {%- elif role == 'assistant' %}
         {%- set ns_loop.last_tool_failed = false %}
+        {%- set ns_loop.round_failed = false %}
         {%- set dropped = (not _preserve) and loop.index0 < ns_last_user.index %}
         {%- set reasoning = '' %}
-        {%- set reasoning_key = false %}
         {%- if dropped %}
             {#- preserve_thinking=false: reasoning before the last user turn
                 is dropped; no rescue (rescuing would resurrect it). -#}
         {%- elif 'reasoning_content' in message %}
-            {%- set reasoning_key = true %}
-            {%- set reasoning = render_reasoning(message['reasoning_content']) | trim %}
+            {%- set reasoning = render_reasoning(message['reasoning_content']) %}
         {%- elif 'reasoning' in message %}
-            {%- set reasoning_key = true %}
-            {%- set reasoning = render_reasoning(message['reasoning']) | trim %}
+            {%- set reasoning = render_reasoning(message['reasoning']) %}
         {%- endif %}
-        {%- set content = render_content(message.get('content'), true) | trim %}
+        {%- set reasoning = strip_think_control_tokens(reasoning) | trim %}
         {#- P4b: strip control tokens from round-tripped assistant text; do
             not re-parse. -#}
-        {%- set content = strip_think_control_tokens(content) %}
-        {%- if reasoning_key and not dropped %}
-            {%- set reasoning = strip_think_control_tokens(reasoning) %}
+        {%- set content = strip_think_control_tokens(render_content(message.get('content'), true) | trim) %}
+        {%- if not dropped %}
             {%- set think_end_token = '' %}
             {%- if '</think>' in content %}
                 {%- set think_end_token = '</think>' %}
@@ -709,51 +733,67 @@ Reminder:
             {%- elif '</think >' in content %}
                 {%- set think_end_token = '</think >' %}
             {%- endif %}
-            {%- if think_end_token %}
-                {%- set content = content.split(think_end_token)[1:] | join(think_end_token) | trim %}
-            {%- elif '<think>' in content %}
-                {%- set content = content.split('<think>')[0] | trim %}
+            {%- set think_open_token = '<think>' %}
+            {%- if think_end_token == '</thinking>' and '<think>' not in content %}
+                {%- set think_open_token = '<thinking>' %}
             {%- endif %}
-        {%- elif not dropped %}
-            {#- Rescue: the harness dropped the reasoning field but the
-                content holds think tags. -#}
-            {%- set think_end_token = '' %}
-            {%- if '</think>' in content %}
-                {%- set think_end_token = '</think>' %}
-            {%- elif '</thinking>' in content %}
-                {%- set think_end_token = '</thinking>' %}
-            {%- elif '</ think>' in content %}
-                {%- set think_end_token = '</ think>' %}
-            {%- elif '</think >' in content %}
-                {%- set think_end_token = '</think >' %}
-            {%- endif %}
-            {%- if think_end_token %}
-                {%- set reasoning_parts = content.split(think_end_token) %}
-                {%- set reasoning = reasoning_parts[0] %}
-                {%- set content = reasoning_parts[1:] | join(think_end_token) %}
-                {%- if '<think>' in reasoning %}
-                    {%- set r_prefix = reasoning.split('<think>')[0] | trim %}
-                    {%- set reasoning = reasoning.split('<think>')[1:] | join('<think>') | trim %}
-                    {%- set content = (r_prefix ~ '\n' ~ content) | trim %}
+            {%- if reasoning %}
+                {#- The reasoning field is authoritative. Only a duplicated
+                    think block at the head of the content is removed; tags
+                    mentioned in prose are kept verbatim. -#}
+                {%- if content.startswith(think_open_token) or (think_end_token and content.split(think_end_token)[0] | trim == reasoning) %}
+                    {%- if think_end_token %}
+                        {%- set content = content.split(think_end_token)[1:] | join(think_end_token) | trim %}
+                    {%- else %}
+                        {%- set content = '' %}
+                    {%- endif %}
                 {%- endif %}
-            {%- elif '<think>' in content %}
-                {%- set prefix = content.split('<think>')[0] %}
-                {%- set think_part = content.split('<think>')[1:] | join('<think>') %}
-                {%- if '<tool_call>' in think_part %}
-                    {%- set reasoning = think_part.split('<tool_call>')[0] %}
-                    {%- set content = prefix ~ '\n<tool_call>' ~ think_part.split('<tool_call>')[1:] | join('<tool_call>') %}
-                {%- else %}
-                    {%- set reasoning = think_part %}
-                    {%- set content = prefix %}
+            {%- else %}
+                {#- Rescue: the reasoning field is missing, null or empty but
+                    the content holds think tags. -#}
+                {%- if think_end_token %}
+                    {%- set reasoning_parts = content.split(think_end_token) %}
+                    {%- set reasoning = reasoning_parts[0] %}
+                    {%- set content = reasoning_parts[1:] | join(think_end_token) %}
+                    {%- if think_open_token in reasoning %}
+                        {%- set r_prefix = reasoning.split(think_open_token)[0] | trim %}
+                        {%- set reasoning = reasoning.split(think_open_token)[1:] | join(think_open_token) %}
+                        {%- set content = r_prefix ~ '\n' ~ content %}
+                    {%- endif %}
+                {%- elif '<think>' in content %}
+                    {%- set prefix = content.split('<think>')[0] | trim %}
+                    {%- set think_part = content.split('<think>')[1:] | join('<think>') %}
+                    {%- if '<tool_call>' in think_part %}
+                        {%- set reasoning = think_part.split('<tool_call>')[0] %}
+                        {%- set content = prefix ~ '<tool_call>' ~ think_part.split('<tool_call>')[1:] | join('<tool_call>') %}
+                    {%- else %}
+                        {%- set reasoning = think_part %}
+                        {%- set content = prefix %}
+                    {%- endif %}
                 {%- endif %}
+                {#- Compact layout: no padding around the rescued parts. -#}
+                {%- set reasoning = reasoning | trim %}
+                {%- set content = content | trim %}
             {%- endif %}
-            {%- set reasoning = strip_think_control_tokens(reasoning) %}
         {%- endif %}
-        {%- set reasoning = reasoning | trim %}
-        {%- if message.get('tool_calls') and message['tool_calls'] is iterable and message['tool_calls'] is not mapping %}
-            {%- if '<tool_call>' in content %}
-                {%- set content = content.split('<tool_call>')[0] | trim %}
-            {%- endif %}
+        {%- if message.get('tool_calls') and message['tool_calls'] is iterable and message['tool_calls'] is not mapping and '<tool_call>' in content %}
+            {#- Cut inline call markup that duplicates the structured calls: a
+                <tool_call> opening a <function= block, or a bare trailing
+                stub. A <tool_call> mentioned in prose is kept. -#}
+            {%- set ns_cut = namespace(text='', done=false) %}
+            {%- for part in content.split('<tool_call>') %}
+                {%- if loop.first %}
+                    {%- set ns_cut.text = part %}
+                {%- elif not ns_cut.done %}
+                    {%- set part_head = part | trim %}
+                    {%- if part_head.startswith('<function=') or (loop.last and not part_head) %}
+                        {%- set ns_cut.done = true %}
+                    {%- else %}
+                        {%- set ns_cut.text = ns_cut.text ~ '<tool_call>' ~ part %}
+                    {%- endif %}
+                {%- endif %}
+            {%- endfor %}
+            {%- set content = ns_cut.text | trim %}
         {%- endif %}
         {{- '<|im_start|>assistant\n<think>' + reasoning + '</think>' + content }}
         {%- if message.get('tool_calls') %}
@@ -761,7 +801,7 @@ Reminder:
         {%- endif %}
         {{- '<|im_end|>\n' }}
     {%- elif role == 'tool' %}
-        {%- set raw_content = render_content(message.get('content')) %}
+        {%- set raw_content = render_content(message.get('content'), true) %}
         {%- if inject_tool_error_warnings is not defined or inject_tool_error_warnings is not false %}
             {#- T-C: error detection is anchored to the head of the payload.
                 Scanning the whole body matched prose ("failed to build" in a
@@ -794,10 +834,16 @@ Reminder:
             {%- endif -%}
             {%- if not is_code and strong_error %}
                 {%- set ns_loop.last_tool_failed = true %}
-                {%- set ns_loop.consecutive_failures = ns_loop.consecutive_failures + 1 %}
+                {#- Parallel failures in one round count once: the model has
+                    not had a chance to react to any of them yet. -#}
+                {%- if not ns_loop.round_failed %}
+                    {%- set ns_loop.consecutive_failures = ns_loop.consecutive_failures + 1 %}
+                    {%- set ns_loop.round_failed = true %}
+                {%- endif %}
             {%- else %}
                 {%- set ns_loop.last_tool_failed = false %}
                 {%- set ns_loop.consecutive_failures = 0 %}
+                {%- set ns_loop.round_failed = false %}
             {%- endif %}
         {%- endif %}
         {{- '<|im_start|>tool\n' + raw_content }}

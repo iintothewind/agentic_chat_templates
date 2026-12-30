@@ -76,7 +76,11 @@ def _env():
 
 
 def _official_templates():
-    """Fetch (and cache) the official templates; None when offline."""
+    """Fetch (and cache) the official templates; None when offline.
+
+    Only a failed download yields None. A template that no longer
+    compiles must fail the tests instead of silently skipping them.
+    """
     CACHE.mkdir(exist_ok=True)
     out = {}
     for key, url in OFFICIAL_URLS.items():
@@ -84,10 +88,12 @@ def _official_templates():
         try:
             if not path.exists():
                 path.write_bytes(urllib.request.urlopen(url, timeout=30).read())
-            source = GEN_TAG.sub("", path.read_text(encoding="utf-8"))
-            out[key] = _env().from_string(source)
-        except Exception:
+        except OSError:
             out[key] = None
+            continue
+        out[key] = _env().from_string(
+            GEN_TAG.sub("", path.read_text(encoding="utf-8"))
+        )
     return out
 
 
