@@ -207,8 +207,14 @@
                         {%- set ns.out = ns.out ~ '?' -%}
                     {%- else -%}
                         {#- tojson keeps C0 control characters escaped, so only
-                            printable and non-ASCII code points are decoded. -#}
-                        {%- if _code < 32 -%}
+                            printable and non-ASCII code points are decoded.
+                            A quote or backslash must stay escaped, or the
+                            nested value is no longer valid JSON. -#}
+                        {%- if _code == 34 -%}
+                            {%- set ns.out = ns.out ~ '\\"' -%}
+                        {%- elif _code == 92 -%}
+                            {%- set ns.out = ns.out ~ '\\\\' -%}
+                        {%- elif _code < 32 -%}
                             {%- set ns.out = ns.out ~ '\\u' ~ ns.uni_buf -%}
                         {%- else -%}
                             {%- set ns.out = ns.out ~ ('%c' | format(_code)) -%}

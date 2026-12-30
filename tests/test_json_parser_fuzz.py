@@ -1,6 +1,6 @@
 """Permanent fuzz tests for the built-in JSON argument parsers.
 
-The three templates expand a JSON string into their native argument syntax.
+The templates expand a JSON string into their native argument syntax.
 These tests compare that expansion against the authoritative oracle:
 
   gemma4  the official google/gemma-4-31B-it chat template, which renders
@@ -24,6 +24,7 @@ from test_qwen36_fixed_template import compile_template, render  # noqa: E402
 G4_TEMPLATE = ROOT / "gemma4_fixed_template.jinja"
 Q38_TEMPLATE = ROOT / "qwen38_fixed_template.jinja"
 Q36_TEMPLATE = ROOT / "qwen36_fixed_template.jinja"
+Q4_TEMPLATE = ROOT / "qwen4_fixed_template.jinja"
 
 POOL = string.printable + "你好世界éüñ🙂\U0001f600"
 STRESS = ',{}[]"\\: \n\t'
@@ -161,6 +162,7 @@ class QwenJsonParserFuzzTests(unittest.TestCase):
         cls.templates = {
             "qwen38": compile_template(path=Q38_TEMPLATE),
             "qwen36": compile_template(path=Q36_TEMPLATE),
+            "qwen4": compile_template(path=Q4_TEMPLATE),
         }
 
     def _render(self, template, arguments):
@@ -223,6 +225,19 @@ class QwenJsonParserFuzzTests(unittest.TestCase):
                     template, json.dumps({"p": {"n": "a\u000bb"}})
                 )
                 self.assertEqual(params["p"], '{"n": "a\\u000bb"}')
+
+    def test_escaped_quote_and_backslash_stay_valid_json(self):
+        """Some encoders emit \\u0022 / \\u005c instead of the short escapes."""
+        raw = '{"p": {"k\\u0022": ["say \\u0022hi\\u0022", "C:\\u005cn", "\\u003cb\\u003e"]}}'
+        for name, template in self.templates.items():
+            with self.subTest(template=name):
+                self.assertEqual(self._render(template, raw), self._expected(json.loads(raw)))
+
+    def test_escaped_quote_in_top_level_string_is_literal(self):
+        for name, template in self.templates.items():
+            with self.subTest(template=name):
+                params = self._render(template, '{"p": "say \\u0022hi\\u0022 \\u005c"}')
+                self.assertEqual(params["p"], 'say "hi" \\')
 
 
 if __name__ == "__main__":

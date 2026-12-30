@@ -606,10 +606,16 @@
     {%- if not is_code and strong_error -%}
         {%- set is_tool_error = true -%}
         {%- set ns_toolfail.last_tool_failed = true -%}
-        {%- set ns_toolfail.consecutive_failures = ns_toolfail.consecutive_failures + 1 -%}
+        {#- Parallel failures in one round count once: the model has not had
+            a chance to react to any of them yet. -#}
+        {%- if not ns_toolfail.round_failed -%}
+            {%- set ns_toolfail.consecutive_failures = ns_toolfail.consecutive_failures + 1 -%}
+            {%- set ns_toolfail.round_failed = true -%}
+        {%- endif -%}
     {%- else -%}
         {%- set ns_toolfail.last_tool_failed = false -%}
         {%- set ns_toolfail.consecutive_failures = 0 -%}
+        {%- set ns_toolfail.round_failed = false -%}
     {%- endif -%}
     {%- if is_tool_error and (inject_tool_error_warnings is not defined or inject_tool_error_warnings is not false) -%}
         {%- if ns_toolfail.consecutive_failures >= 2 -%}
@@ -623,7 +629,7 @@
 
 {%- set ns = namespace(prev_message_type=None, prev_non_tool_role=None) -%}
 {%- set loop_messages = messages -%}
-{%- set ns_toolfail = namespace(last_tool_failed=false, consecutive_failures=0) -%}
+{%- set ns_toolfail = namespace(last_tool_failed=false, consecutive_failures=0, round_failed=false) -%}
 
 {%- if not messages -%}
     {{- raise_exception('No messages provided.') -}}
@@ -718,6 +724,7 @@
 {%- for message in loop_messages -%}
     {%- if message['role'] != 'tool' -%}
     {%- set ns.prev_message_type = None -%}
+    {%- set ns_toolfail.round_failed = false -%}
     {%- set role = 'model' if message['role'] == 'assistant' else message['role'] -%}
     {#- P8: O(1) continuation via prev_non_tool_role (official 2607) -#}
     {%- set continue_same_model_turn = (role == 'model' and ns.prev_non_tool_role == 'assistant') -%}
