@@ -611,6 +611,7 @@ class Qwen36FixedChatTemplateTests(unittest.TestCase):
             messages=[
                 {"role": "user", "content": "run"},
                 {"role": "tool", "content": '{"error": true}'},
+                {"role": "assistant", "content": "retrying"},
                 {"role": "tool", "content": '{"error": true}'},
             ],
         )
