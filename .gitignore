@@ -1,5 +1,6 @@
 __pycache__/
 tests/_official_qwen38/
+tests/_official_qwen4/
 *.py[cod]
 .pytest_cache/
 .venv/
