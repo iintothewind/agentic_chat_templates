@@ -16,15 +16,25 @@ protocol fidelity, then add harness-oriented defaults and fault tolerance.
 | [`gemma4_fixed_template.jinja`](gemma4_fixed_template.jinja) | Gemma 4 (`12B` / `26B-A4B` / `31B`, etc.) | `<\|turn\|>`, `<\|think\|\>`, `<\|channel>thought`, `<\|tool_call>call:name{...}` |
 | [`qwen36_fixed_template.jinja`](qwen36_fixed_template.jinja) | Qwen3.5 / Qwen3.6 (Instruct, Coder, VL, thinking) | `<\|im_start\|\>`, `<think>`, `<tool_call>` / `<parameter>` |
 | [`qwen38_fixed_template.jinja`](qwen38_fixed_template.jinja) | Qwen3.8 | same as 3.6, plus native `reasoning_effort` |
+| [`qwen4_fixed_template.jinja`](qwen4_fixed_template.jinja) | Qwen4 (e.g. `Qwen4-35B-A3B`) | `<\|im_start\|>`, `<think>`, `<tool_call>` / `<parameter>`, dedicated tool turns, native `reasoning_effort` |
 
 Not for Gemma 2/3 or Qwen2.5 — those use different chat protocols.
-Do not mix Qwen 3.6 and 3.8 templates; 3.8 is the only family with
-prompt-steered effort levels.
+Also not for Qwen 4: Qwen4 changed the wire format (compact think
+blocks, dedicated tool turns, an always-present reasoning-effort system
+line), so it gets its own template. Do not mix Qwen 3.6 / 3.8 / 4
+templates; each family has its own protocol and effort semantics.
 
 The Gemma 4 template is based on Google’s official **Gemma 4 260709**
 canonical chat template (published 2026-07-09; tool-calling loops, turn
 closures, and thinking content-ordering), then further optimized for
 agentic multi-turn tool use.
+
+The Qwen 4 template is based on the official **Qwen4-35B-A3B**
+`tokenizer-compat/chat_template.jinja` and must stay byte-identical to
+it on official-valid inputs (Qwen4’s hybrid attention makes stray bytes
+around `think` / `tool_call` boundaries cost cache rollbacks). The
+fork-only additions are leniency kwargs and prompt-level steering; see
+the template header for the full deviation inventory.
 
 ## Design principles
 
@@ -57,6 +67,10 @@ My Models → model settings → Prompt Template → paste the `.jinja` path.
 # Qwen3.8
 --chat-template /path/to/qwen38_fixed_template.jinja \
 --tool-call-parser qwen3_coder --reasoning-parser qwen3
+
+# Qwen4
+--chat-template /path/to/qwen4_fixed_template.jinja \
+--tool-call-parser qwen4 --reasoning-parser qwen4
 ```
 
 ### Prompt-level thinking control
@@ -94,6 +108,25 @@ Harness aliases: `high` / `max` → `xhigh`, `minimal` → `low`, `none` / `off`
 {"role": "user", "content": "<|think_medium|>\nNormal."}
 {"role": "user", "content": "<|think_xhigh|>\nGo deep."}
 ```
+
+### Qwen 4 reasoning effort
+
+Qwen 4 uses the official ladder `xhigh` / `high` / `low` / `off`
+(default `high`), announced in an always-present first system line:
+`Reasoning effort is set to {effort}.` Unlike 3.8, `high` is a
+canonical value, not an alias. Harness aliases (case-insensitive):
+`medium` → `high`, `minimal` → `low`, `max` / `maximum` → `xhigh`,
+`none` → `off`. `enable_thinking=false` forces `off` (lenient: no
+conflict raise — an explicit effort wins otherwise).
+
+```json
+{"extra_body": {"chat_template_kwargs": {"reasoning_effort": "low"}}}
+```
+
+Prompt-level tokens work the same as 3.8 (`<|think_off|>`,
+`<|think_on|>`, `<|think_low|>`, `<|think_medium|>`, `<|think_xhigh|>`,
+plus `<|think_minimal|>`, `<|think_high|>`, `<|think_max|>`), steered by
+the first system/developer message or the last user turn.
 
 ### Fixed behaviour
 
@@ -153,6 +186,23 @@ Restore closer-to-upstream behavior when needed:
 }
 ```
 
+**Qwen 4**
+
+```json
+{
+  "enable_thinking": true,
+  "reasoning_effort": "high",
+  "preserve_thinking": true,
+  "verbose_tool_instructions": false,
+  "strict_tool_arguments": true,
+  "inject_tool_error_warnings": false
+}
+```
+
+The Qwen 4 fork has no `unwrap_tool_envelope` kwarg: tool schemas are
+always rendered in the official envelope shape (`{"type": "function",
+...}`), bare function schemas are wrapped automatically.
+
 Pass via your server's `chat_template_kwargs` / `extra_body` path
 (e.g. OpenAI-compatible `extra_body.chat_template_kwargs`).
 
@@ -175,9 +225,17 @@ parsers, plus a comparison against the **official** upstream templates:
   mapping for `tool_call.arguments`, so the same value is rendered
   twice: as a dict on the official template, as a JSON string on the
   fork. The tool-call fragments must be identical.
+- **Qwen 4** - compared against `Qwen/Qwen4-35B-A3B`'s
+  `tokenizer-compat/chat_template.jinja`. Same fragment fuzz as above,
+  plus a full-render comparison: on official-valid inputs with
+  `verbose_tool_instructions=false` and `inject_tool_error_warnings=false`
+  the fork must be byte-identical to the official template.
 
 The official templates are cached under `tests/_official_qwen38/` and
-skipped when the network is unavailable.
+`tests/_official_qwen4/` and skipped when the network is unavailable.
+Both comparisons strip the official `{% generation %}` inference markers
+before compiling (plain Jinja2 cannot parse them; stripping is
+output-neutral).
 
 ## License
 

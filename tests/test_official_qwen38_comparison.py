@@ -22,6 +22,12 @@ format, so both are checked.
 The fetch is cached under tests/_official_qwen38/ (git-ignored) and the
 comparison is skipped when the network is unavailable.
 
+The official templates wrap assistant bodies in {% generation %} tags
+(inference token-budget markers) that plain Jinja2 cannot parse, so
+they are stripped before compiling. Stripping is output-neutral for
+the compared tool-call fragments (which are extracted starting at the
+<tool_call> tag itself).
+
 For reference, the official template renders each argument value with:
 
     args_value | string if args_value is string else args_value | tojson
@@ -31,6 +37,7 @@ so a string keeps its raw text while every other value is JSON.
 
 import json
 import random
+import re
 import string
 import unittest
 import urllib.request
@@ -49,6 +56,8 @@ OFFICIAL_URLS = {
 }
 
 CACHE = TESTS / "_official_qwen38"
+
+GEN_TAG = re.compile(r"\{%-?\s*(?:end)?generation\s*-?%\}")
 
 
 def _env():
@@ -75,7 +84,8 @@ def _official_templates():
         try:
             if not path.exists():
                 path.write_bytes(urllib.request.urlopen(url, timeout=30).read())
-            out[key] = _env().from_string(path.read_text(encoding="utf-8"))
+            source = GEN_TAG.sub("", path.read_text(encoding="utf-8"))
+            out[key] = _env().from_string(source)
         except Exception:
             out[key] = None
     return out
