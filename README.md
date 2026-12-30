@@ -34,7 +34,8 @@ The Qwen 4 template is based on the official **Qwen4-35B-A3B**
 it on official-valid inputs (Qwen4’s hybrid attention makes stray bytes
 around `think` / `tool_call` boundaries cost cache rollbacks). The
 fork-only additions are leniency kwargs and prompt-level steering; see
-the template header for the full deviation inventory.
+the template header and the *Qwen 4 fixed vs. official* table for the
+full inventory.
 
 ## Design principles
 
@@ -141,6 +142,30 @@ the first system/developer message or the last user turn. Each token
 resolves like the same-named kwarg value, so `<|think_high|>` means
 `high` here, not `xhigh` as in 3.8.
 
+### Qwen 4 fixed vs. official
+
+How `qwen4_fixed_template.jinja` differs from the official
+`tokenizer-compat/chat_template.jinja`. The wire format is identical; the
+fork adds harness features and leniency. With
+`verbose_tool_instructions=false`, `inject_tool_error_warnings=false`, and
+official kwarg values, every render the official accepts is
+**byte-identical** — locked by `tests/test_official_qwen4_comparison.py`
+(fragment fuzz + full-render cases).
+
+| Area | Official | Fixed |
+|------|----------|-------|
+| Prompt-level think control | kwargs only | `<\|think_on/off/low/medium/high/xhigh/minimal/max\|>` tokens steered by the first system/developer message or the last user turn; tokens elsewhere (tool payloads included) render verbatim |
+| Tool-error handling | none | head-anchored detection injects a diagnostic warning into the tool turn; consecutive failures (counted per assistant round, parallel failures count once) prefill `<tool_call>` at the generation prompt; `inject_tool_error_warnings=false` disables |
+| String tool arguments | raises on non-empty strings | raw by default; `parse_string_arguments=true` expands with a built-in pure-Jinja parser (nested `"` / `\` escapes preserved, no `from_json`); `strict_tool_arguments=true` restores the official raise |
+| Tool instructions | official text only | default adds an IMPORTANT block (plan inside `think`, emit calls immediately after `<tool_call>`, parallel calls back-to-back with no newline); `verbose_tool_instructions=false` reverts to official verbatim |
+| Thinking kwargs | raises on conflicts (`enable_thinking` vs effort) and non-boolean values | lenient: `enable_thinking=false` forces `off`, `true` defers to an explicit effort; invalid `preserve_thinking` drops reasoning instead of raising (default `true`, same as official) |
+| Effort values | `xhigh` / `high` / `low` / `off` only, raises otherwise | same ladder plus case-insensitive aliases `medium`→`high`, `minimal`→`low`, `max`/`maximum`→`xhigh`, `none`→`off` |
+| Malformed assistant content | reasoning comes from `reasoning_content` / `reasoning` only; think tags inside content render as plain text | rescues think blocks from content when the reasoning field is missing, null, or empty (`</think>`, `</thinking>`, `</ think>`, `</think >`, unclosed variants); prose mentions kept — only a duplicated think block or inline call markup is cut; rescued reasoning also gets control tokens stripped; compact layout preserved |
+| Vision part IDs | none | `add_vision_id=true` prefixes `Picture N:` / `Video N:` |
+| Tool-result reordering | `sort(attribute='position')` — rejected by restricted Jinja engines (e.g. llama.cpp) | same semantics via a position-bucket selection sort |
+| `{% generation %}` blocks | present (HF training token masks) | dropped; inference output identical, every restricted runtime can parse |
+| Media in system/developer turns | allowed | raises (harness-bug guard) |
+
 ### Fixed behaviour
 
 Differences from the upstream templates that these forks correct. Each one is
@@ -149,7 +174,7 @@ covered by a regression test in `tests/`.
 | Area | Upstream | Here |
 |------|----------|------|
 | Multimodal content parts | a string part is sniffed for `image` / `video`, so `["an image of a cat"]` renders as a vision token; a part without those words raises | string parts render as text, other parts render as text, only real image/video parts become vision tokens |
-| JSON-string tool arguments (Gemma 4) | `arguments` must already be a dict; a JSON string is emitted raw inside `call:f{...}` | `parse_string_arguments=true` expands a JSON object into the exact fragment the official template emits for a mapping (`key:<|"|>value<|"|>,num:42`), with a built-in parser (no `from_json` filter, so it works on transformers / vLLM / SGLang as well as LM Studio); `\uXXXX` escapes are decoded, so CJK arguments survive `json.dumps(ensure_ascii=True)` |
+| JSON-string tool arguments (Gemma 4) | `arguments` must already be a dict; a JSON string is emitted raw inside `call:f{...}` | `parse_string_arguments=true` expands a JSON object into the exact fragment the official template emits for a mapping (`key:<\|"\|>value<\|"\|>,num:42`), with a built-in parser (no `from_json` filter, so it works on transformers / vLLM / SGLang as well as LM Studio); `\uXXXX` escapes are decoded, so CJK arguments survive `json.dumps(ensure_ascii=True)` |
 | JSON-string tool arguments | `arguments` must already be a dict; a JSON string is emitted raw inside `<function=...>` | `parse_string_arguments=true` expands a JSON object into `<parameter=...>` blocks with a built-in parser (no `from_json` filter, so it works on transformers / vLLM / SGLang as well as LM Studio); `\uXXXX` escapes are decoded, so CJK arguments survive `json.dumps(ensure_ascii=True)` |
 | Tool-error detection | the whole payload body is scanned, so prose like `failed to build` or a `command not found` string inside a source file triggers a false "the tool call returned an error" warning | detection is anchored to the head of the payload and to real error fields, so log prose and code snippets no longer raise false warnings |
 | Consecutive tool failures | parallel failures in one round count as consecutive, so a single bad round disables thinking | failures are counted per assistant round |
